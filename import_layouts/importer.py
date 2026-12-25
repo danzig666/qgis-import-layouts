@@ -194,7 +194,8 @@ def suggest_mapping(source_project, dest_project, layer_ids=None):
             mapping[sid] = (best.id(), method)
             continue
 
-        by_source = dest_sources.get(src_source)
+        # Annotation, group and embedded layers have no data source to compare.
+        by_source = dest_sources.get(src_source) if src_source else None
         if by_source:
             mapping[sid] = (by_source[0].id(), MATCH_SOURCE)
             continue
@@ -210,6 +211,30 @@ def _unique_name(manager, name):
     while manager.layoutByName("{} ({})".format(name, n)) is not None:
         n += 1
     return "{} ({})".format(name, n)
+
+
+def _detach_layers(root, ids):
+    """Make the references to layers ``ids`` unresolvable.
+
+    QGIS also finds a layer by its stored name and data source, so changing the id is not enough.
+    """
+    stack = [root]
+    while stack:
+        e = stack.pop()
+        stack.extend(_child_elements(e))
+        attrs = e.attributes()
+        names = [attrs.item(i).nodeName() for i in range(attrs.count())]
+        used = [n for n in names if e.attribute(n) in ids]
+        text = e.firstChild().toText()
+        in_text = not text.isNull() and text.data() in ids
+        for n in used:
+            e.setAttribute(n, e.attribute(n) + "_unmapped")
+        if in_text:
+            text.setData(text.data() + "_unmapped")
+        if used or in_text:
+            for n in names:
+                if n.lower().endswith("source"):
+                    e.setAttribute(n, "")
 
 
 def _check_layout(layout, dest_project):
@@ -240,6 +265,9 @@ def import_layouts(source_project, layouts, mapping, dest_project, conflict=CONF
     manager = dest_project.layoutManager()
     id_map = {s: d for s, d in mapping.items() if d and d != s}
     regex = _id_regex(id_map.keys())
+    # Layers that QGIS would find here although the user set them to "not mapped".
+    unmapped = [s for s, d in mapping.items() if not d]
+    detached = {s for s, (d, _m) in suggest_mapping(source_project, dest_project, unmapped).items() if d}
     results = []
 
     for src in layouts:
@@ -258,6 +286,8 @@ def import_layouts(source_project, layouts, mapping, dest_project, conflict=CONF
             result.status = "failed"
             result.warnings.append(err)
             continue
+        if detached:
+            _detach_layers(doc.documentElement(), detached)
 
         context = QgsReadWriteContext()
         context.setPathResolver(QgsPathResolver(source_project.path))

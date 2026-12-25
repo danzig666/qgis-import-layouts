@@ -37,6 +37,7 @@ class ImportLayoutsDialog(QDialog):
         super().__init__(parent)
         self.iface = iface
         self.source = None
+        self.source_mtime = None
         self.mapping = {}  # source layer id -> (dest layer id or None, method)
         self._filling = False
 
@@ -124,11 +125,37 @@ class ImportLayoutsDialog(QDialog):
         self.button_box.rejected.connect(self.reject)
         layout.addWidget(self.button_box)
 
+        # The dialog is not modal: follow layer removals and project switches.
+        QgsProject.instance().layersRemoved.connect(self._layers_removed)
+        QgsProject.instance().readProject.connect(self._project_read)
+
     # ------------------------------------------------------------------ source
     def refresh_destination(self):
         """Re-evaluate the mapping against the (possibly changed) current project."""
+        if self.source and self._mtime(self.source.path) not in (None, self.source_mtime):
+            self.load_source(self.source.path)  # saved again since it was parsed
         self.mapping = {}
         self.update_mapping_table()
+
+    @staticmethod
+    def _mtime(path):
+        try:
+            return os.path.getmtime(path)
+        except OSError:
+            return None
+
+    def _layers_removed(self, *_):
+        project = QgsProject.instance()
+        gone = [lid for lid, (dest, _m) in self.mapping.items()
+                if dest and project.mapLayer(dest) is None]
+        if gone:
+            for lid in gone:
+                del self.mapping[lid]
+            self.update_mapping_table()
+
+    def _project_read(self, *_):
+        if self.isVisible():
+            self.refresh_destination()
 
     def load_source(self, path):
         self.source = None
@@ -139,6 +166,7 @@ class ImportLayoutsDialog(QDialog):
             self.update_mapping_table()
             return
         QgsSettings().setValue(SETTINGS_DIR, os.path.dirname(path))
+        self.source_mtime = self._mtime(path)
         try:
             self.source = importer.SourceProject(path)
         except Exception as e:  # noqa: BLE001 - show any parse/zip error to the user
@@ -243,8 +271,10 @@ class ImportLayoutsDialog(QDialog):
                 combo.setAllowEmptyLayer(True)
             dest_id, method = self.mapping.get(lid, (None, importer.MATCH_NONE))
             combo.setLayer(QgsProject.instance().mapLayer(dest_id) if dest_id else None)
-            combo.layerChanged.connect(
-                lambda layer, lid=lid, combo=combo: self._layer_changed(lid, layer, combo))
+            # Only the user's own choice counts: layerChanged is unreliable when the
+            # project's layers change (not emitted, or emitted with None).
+            combo.activated.connect(
+                lambda _i, lid=lid, combo=combo: self._layer_changed(lid, combo.currentLayer(), combo))
             table.setCellWidget(row, COL_DEST, combo)
 
             table.setItem(row, COL_MATCH, self._match_item(method))
